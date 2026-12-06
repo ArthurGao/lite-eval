@@ -380,6 +380,7 @@ A run record is **never changed** once written. Re-scoring produces a new run, a
   - the local `.env` is not read.
 - **Self-checks** (R13): after a run, check the following and write them into `warnings`:
   - several configs have exactly the same per-case scores;
+  - a non-deterministic target returned the same output on every repeat of (nearly) every case (§18.17 `identical_repeats`);
   - all cases fail;
   - some tag group has no cases;
   - the dataset is synthetic.
@@ -981,6 +982,7 @@ add little, and are not split out. E4 and later are extensions after v1.
   - Codex (whole-repo read-only review): only the `limit` item above; failure counts and status, the output cache key, the Viewer cache, masking and HTML export, Viewer security and paths, statistics and gates, the CI billing guard and CLI exit codes were all checked and no problems were found.
   - Break script: of E7's 14 changes, 12 turned red in the first round; for the two that did not (the hint when the budget stops at the third retry, the order of scores.jsonl) tests were added and then 14/14 turned red, and the source was restored.
   - Verification: ruff, format, mypy; pytest 525 passed (locked versions, `CI=true`, lowest declared versions); `-m kb` passes; `openapi.json` is up to date; frontend typecheck, lint, test (19), build, e2e (8) pass.
+- **`identical_repeats` self-check (2026-12-06, runner; approved by the owner)**: a non-deterministic target whose repeats return the same value for ≥ 90% of cases now gets the warning `identical_repeats` (§18.17), because a cache inside the host that ignores the repeat makes the spread 0 and `within_noise` silent; hosts are told to key their cache on `current_repeat` (§18.20). `_Identity` carries `deterministic`, read once for the default repeat count and the check. No contract change (a warning code is a free string; the Viewer lists warnings generically). Tests: one that warns, canonical-JSON identity, and five that do not (values differ, under the share, errored repeats, one repeat, deterministic target); each seen red by breaking its line. /simplify: accepted (the check moved into `_generation_warnings`, `deterministic` read once, the message shortened with the lite-cache detail kept here, the negative tests parametrised); not accepted: having `compare` relay the runs' stored warnings (a change to the comparison output, outside this change). Codex: no findings. Verification: ruff, format, mypy; pytest 534 passed.
 
 ## 17. Decided pre-start questions (2026-11-13)
 
@@ -1282,6 +1284,12 @@ Each migration is verified in two layers:
   - in tests, the self-written hit@k, MRR and nDCG must agree with ranx on a fixed sample run;
   - `lite-eval run --crosscheck` computes again with ranx at run time and gives a warning if the difference exceeds 1e-9.
 - **`within_noise`**: defined in §18.1.
+- **`identical_repeats`** (added 2026-12-06, owner-approved):
+  - Why: lite-eval's own cache keys on the repeat (§18.5), but a cache inside the system under test may not. A host calling lite-model with a lite-cache hook builds the same key for every repeat (lite-cache keys on scope, role, model, messages and parameters, not on the repeat), so repeats 1… replay repeat 0, the spread is 0, and `within_noise` stays silent because it requires a spread > 0 (§18.1): the run reads as stable when nothing was measured.
+  - Condition: the target is non-deterministic (`deterministic: false`; a deterministic target is expected to repeat itself), `repeats` > 1, and of the cases with at least two successful outputs (errored repeats are left out: `target_errors` covers them, and they carry no value), at least 90% returned the same value on every successful repeat. "Same" compares the canonical JSON of `Output.value` (§18.6: key order and Unicode normalisation do not matter); the trace is not compared, since latency and usage differ even on a replay.
+  - Threshold: a share, following `target_errors` (10%), not "any case": a model at low temperature often repeats a short answer exactly, so warning on any case would fire on most honest runs, while a replay cache makes practically every case identical.
+  - Message: how many of the eligible cases were identical, and the fix: key the cache below the target on `current_repeat` (with lite-model: pass it in `call_context`). The details stay here, not in the message: lite-cache keys only on its scope among the context values, so with lite-cache the repeat goes into the scope, e.g. `scope=f"{scope}/r{repeat}"`; disabling the host's cache during the eval also works.
+  - It is derived from outputs, so `rescore` keeps it.
 - **Others**:
   - `all_failed`: there are outputs, but not one score passed or is greater than 0.
   - `target_errors`: warns when errored outputs (including timeouts, call exceptions and 429s when the quota runs out) are 10% or more of all outputs, stating the number of errors, the counts by error kind and one example; the terminal report's header also states the number of errors. Errors still count in the denominator (rule 4), and this warning keeps people from taking such a score as the level of the system under test (2026-11-18: gpt-sub's subscription quota ran out midway through a calibration, 104/223 calls failed, and the run was still complete with a score of 0.529, yet the error count could only be seen by turning to the end of the report).
@@ -1323,6 +1331,7 @@ Each migration is verified in two layers:
   - The module is imported from one level above the root (the user's repository root), and is put on `sys.path` only during the import.
   - The return value must satisfy the protocol of §5.3; an optional attribute `deterministic: bool` (default True) makes the Suite run 2 times when it is False and the Suite does not write `repeats`.
   - Which repeat is current: before each call of `run(case)` the runner sets the context variable `lite_eval.targets.base.current_repeat` (starting at 0), which a Target that wants to seed by repeat reads; the signature of `run` does not change.
+  - A host whose Target calls lite-model must let a cache below it tell repeats apart: put `current_repeat` into `call_context` (and, for lite-cache, into the `scope`, which is what its key reads); otherwise every repeat replays the first answer and the run carries `identical_repeats` (§18.17).
 - **Suite fields (E1)**:
   - Fields: `schema_version, name, pack?, dataset, targets[{python, configs}], scorers[], metrics[], repeats?, concurrency, timeout_s, seed, budget{max_cost_usd, max_calls}, redact[], expect_features[], expect_tags{}, allow_paid_in_ci, cache (auto|on|off), gate`.
   - An unknown field is an error (exit code 2).

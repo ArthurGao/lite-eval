@@ -12,7 +12,8 @@ if TYPE_CHECKING:
 
 # The repeat index (from 0) of the output being generated, set by the runner around each
 # `run(case)` call. A target that seeds or varies by repeat reads it; the protocol stays
-# `run(case)`.
+# `run(case)`. A cache inside the target must key on it too, or every repeat replays the first
+# answer (design §18.17 `identical_repeats`); with lite-model, pass it in `call_context`.
 current_repeat: ContextVar[int] = ContextVar("lite_eval_current_repeat", default=0)
 # True during the untimed warm-up call (design §18.18), whose output is discarded.
 warming_up: ContextVar[bool] = ContextVar("lite_eval_warming_up", default=False)

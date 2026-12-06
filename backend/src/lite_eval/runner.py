@@ -180,6 +180,7 @@ class _Identity:
     setup: dict[str, Any]
     info: dict[str, str]
     billing: Billing
+    deterministic: bool  # optional member, default True (targets/base.py)
 
     @classmethod
     def of(cls, target: Target) -> "_Identity":
@@ -190,6 +191,7 @@ class _Identity:
             setup=target.setup_identity(),
             info=target.info(),
             billing=target.billing(),
+            deterministic=getattr(target, "deterministic", True),
         )
 
 
@@ -501,6 +503,8 @@ def _generation_warnings(
     if gen.corrupt:
         w.append(_warn("cache_corrupt", f"{gen.corrupt} unreadable cache entries regenerated"))
     w += _target_error_warnings(gen.outputs)
+    if not identity.deterministic:
+        w += _identical_repeat_warnings(gen.outputs)
     if gen.skipped:
         w.append(_warn("budget_exhausted", f"budget reached: {gen.skipped} outputs not generated"))
     return w
@@ -525,6 +529,33 @@ def _target_error_warnings(outputs: Sequence[Output]) -> list[RunWarning]:
             "target_errors",
             f"{len(errored)} of {len(outputs)} outputs are target errors ({by_kind}; e.g. "
             f"{first.message[:200]}): the metrics measure these failures as much as the target",
+        )
+    ]
+
+
+IDENTICAL_REPEATS_SHARE = 0.9  # from this share of replayed cases the spread is not a measurement
+
+
+def _identical_repeat_warnings(outputs: Sequence[Output]) -> list[RunWarning]:
+    """Design §18.17 `identical_repeats`: a non-deterministic target whose repeats return the
+    same value (canonical JSON) for nearly every case is likely served by a cache below it that
+    ignores the repeat, so a spread of 0 would read as stable. Only successful outputs count, and
+    only cases with at least two of them."""
+    values: dict[str, list[str]] = {}
+    for o in outputs:
+        if o.error is None:
+            values.setdefault(o.case_id, []).append(content_hash(o.value))
+    eligible = [v for v in values.values() if len(v) > 1]
+    same = sum(len(set(v)) == 1 for v in eligible)
+    if not same or same < IDENTICAL_REPEATS_SHARE * len(eligible):
+        return []
+    return [
+        _warn(
+            "identical_repeats",
+            f"{same} of {len(eligible)} cases returned the same output on every repeat: a cache "
+            "below the target may be replaying one answer, so the spread is not measured; key "
+            "it on lite_eval's current_repeat (with lite-model: pass it in call_context; "
+            "design §18.17)",
         )
     ]
 
@@ -628,10 +659,10 @@ def _ci_guard(
     )
 
 
-def _repeats(suite: Suite, target: Target) -> int:
+def _repeats(suite: Suite, identity: _Identity) -> int:
     if suite.spec.repeats is not None:
         return suite.spec.repeats
-    return 1 if getattr(target, "deterministic", True) else 2
+    return 1 if identity.deterministic else 2
 
 
 def _status(gen: _Generation, judge_skipped: int) -> RunStatus:
@@ -723,7 +754,7 @@ async def _run_config(
         known = KnownValues({**_known(target).values, **judges.secrets})
         redactor = ctx.redactor.with_known(known)
         identity = _Identity.of(target)
-        repeats = _repeats(ctx.suite, target)
+        repeats = _repeats(ctx.suite, identity)
         started = datetime.now(UTC)
         generation = await _Generator(
             ctx.suite,

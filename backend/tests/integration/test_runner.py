@@ -313,6 +313,72 @@ def test_a_non_deterministic_target_runs_twice_and_reports_the_spread(tmp_path: 
     assert m.value == pytest.approx((0.5 + 1 + 1) / 3)  # per-case mean first, then over cases
 
 
+def identical_repeats(result: RunResult) -> list[str]:
+    return [w.message for w in result.record.warnings if w.code == "identical_repeats"]
+
+
+def test_a_non_deterministic_target_whose_repeats_all_match_is_warned(tmp_path: Path) -> None:
+    """A cache below the target that ignores the repeat (design §18.17) replays one answer, so
+    the spread is 0 and within_noise stays silent; the run says how many cases were replays."""
+    (result,) = run(tmp_path, [("a", FakeTarget(deterministic=False))], repeats=3)
+
+    (message,) = identical_repeats(result)
+    assert message.startswith("3 of 3 cases returned the same output on every repeat")
+    assert "current_repeat" in message
+
+
+def test_identical_repeats_compares_canonical_json(tmp_path: Path) -> None:
+    # The same object with its keys in another order is the same output.
+    target = FakeTarget(
+        deterministic=False,
+        default=Step(value={"a": 1, "b": 2}, echo_expected=False),
+        per_repeat={
+            (c, 1): Step(value={"b": 2, "a": 1}, echo_expected=False) for c in ("q1", "q2", "q3")
+        },
+    )
+    (result,) = run(tmp_path, [("a", target)], repeats=2)
+
+    (message,) = identical_repeats(result)
+    assert message.startswith("3 of 3 cases")
+
+
+def _differing() -> FakeTarget:
+    other = {("q1", 1): "Auckland", ("q2", 2): "5", ("q3", 1): "grey"}
+    return FakeTarget(
+        deterministic=False,
+        per_repeat={k: Step(value=v, echo_expected=False) for k, v in other.items()},
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "repeats"),
+    [
+        pytest.param(_differing(), 3, id="repeats-differ"),
+        # 2 of 3 cases repeat exactly: an LLM often does that on short answers, not a replay.
+        pytest.param(
+            FakeTarget(
+                deterministic=False,
+                per_repeat={("q1", 1): Step(value="Auckland", echo_expected=False)},
+            ),
+            2,
+            id="under-the-share",
+        ),
+        # Every output errors: target_errors covers that; no value was replayed.
+        pytest.param(
+            FakeTarget(deterministic=False, default=Step(raise_exception=True)),
+            2,
+            id="errored-repeats",
+        ),
+        pytest.param(FakeTarget(deterministic=False), 1, id="single-repeat"),
+        pytest.param(FakeTarget(deterministic=True), 3, id="deterministic-target"),
+    ],
+)
+def test_no_identical_repeats_warning(tmp_path: Path, target: FakeTarget, repeats: int) -> None:
+    (result,) = run(tmp_path, [("a", target)], repeats=repeats)
+
+    assert identical_repeats(result) == []
+
+
 def test_concurrency_is_bounded(tmp_path: Path) -> None:
     cases = [{"id": f"q{i}", "input": i, "expected": i} for i in range(6)]
     target = FakeTarget(default=Step(delay_s=0.02))
